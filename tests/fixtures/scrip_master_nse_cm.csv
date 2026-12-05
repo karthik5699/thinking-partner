@@ -1,0 +1,3 @@
+pSymbol,pGroup,pExchSeg,pInstType,pSymbolName,pTrdSymbol,pOptionType,pScripRefKey,pISIN,pAssetCode,pSubGroup,pCombinedSymbol,pDesc,amcCode,pContractId,dTickSize,lLotSize,lExpiryDate,lMultiplier,lPrecision,dStrikePrice;,pExchange,pInstName
+26000,,nse_cm,INDEX,NIFTY,Nifty 50,XX,Nifty 50,,,,Nifty 50,Nifty 50,,,0.05,1,0,1,2,-1,NSE,INDEX
+26017,,nse_cm,INDEX,INDIAVIX,India VIX,XX,India VIX,,,,India VIX,India VIX,,,0.05,1,0,1,2,-1,NSE,INDEX

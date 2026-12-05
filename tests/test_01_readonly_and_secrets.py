@@ -53,19 +53,24 @@ def test_secret_redaction_and_zero_secrets_in_config_or_fixtures() -> None:
 
     cfg_text = (REPO / "config" / "config.yaml").read_text(encoding="utf-8")
     cfg = yaml.safe_load(cfg_text)
-    assert cfg["broker"]["min_call_interval_sec"] == 2.5
+    assert cfg["broker"]["min_call_interval_sec"] == 2.5 and "scrip_master_urls" not in cfg["broker"]
     assert cfg["risk"]["max_payoff_loss_inr"] == 16000.0
+    assert {2026, 2027} <= set(cfg["market"]["holidays"].keys())
     assert not re.search(r"(mpin|password|totp_secret|api_secret|access_token)\s*:", cfg_text, re.I)
 
+    kotak_src = (SRC_DIR / "kotak_adapter.py").read_text(encoding="utf-8")
+    assert "totp_validate" not in kotak_src and "mpin" not in kotak_src.lower()
+    assert "/script-details/1.0/" not in kotak_src and "/charts/v1/" not in kotak_src
+
     sess = json.loads((REPO / "tests" / "fixtures" / "session.json").read_text(encoding="utf-8"))
-    assert sess["token"].startswith("DUMMY_") and sess["sid"].startswith("DUMMY_")
-    assert not any(k in sess for k in ("totp", "mpin", "password", "secret"))
+    assert sess["session_date"] == "2026-04-08" and sess["verified"] is True
+    assert not any(k in sess for k in ("token", "sid", "totp", "mpin", "password", "secret", "mobile", "ucc"))
 
 
 def test_readme_covers_install_commands_and_weekday_only_cron() -> None:
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     assert "pip install -e ." in readme and "TZ=Asia/Kolkata" in readme and "next_action" in readme
-    for cmd in ("auth-verify", "premarket", "collect-oc", "scan-1h", "ingest-eod", "log-trade", "mark-dispatched", "prune"):
+    for cmd in ("auth-login", "auth-verify", "premarket", "collect-oc", "scan-1h", "ingest-eod", "log-trade", "mark-dispatched", "prune"):
         assert f"tp {cmd}" in readme or f"$TP {cmd}" in readme, f"Missing {cmd} in README"
     cron_block = re.search(r"```cron\n(.*?)\n```", readme, re.S)
     assert cron_block is not None

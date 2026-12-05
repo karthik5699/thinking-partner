@@ -54,6 +54,7 @@ def test_bhavcopy_split_idempotent_and_missing_day_quarantine(tmp_path: Path) ->
 def test_cli_dry_run_all_subcommands_text_mode_and_holiday_gates(tmp_path: Path) -> None:
     cfg_p, fx, db_p, _ = _setup_env(tmp_path)
     dry_cmds = [
+        ["--dry-run", "--as-of", "2026-04-08T07:25:00+05:30", "auth-login", "--totp", "123456"],
         ["--dry-run", "--as-of", "2026-04-08T09:01:00+05:30", "auth-verify", "--attempt", "primary"],
         ["--dry-run", "--as-of", "2026-04-08T08:45:00+05:30", "premarket"],
         ["--dry-run", "--as-of", "2026-04-08T09:20:00+05:30", "collect-oc", "--slot", "09:20"],
