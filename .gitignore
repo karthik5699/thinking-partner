@@ -2,6 +2,7 @@
 .env
 .env.*
 *session*.json
+!tests/fixtures/session.json
 data/
 *.db
 *.db-wal
@@ -17,4 +18,5 @@ dist/
 
 # Archives & temporary outputs
 *.zip
+!tests/fixtures/*.zip
 *.log

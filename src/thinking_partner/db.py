@@ -138,7 +138,15 @@ def load_nifty_daily_closes(conn: sqlite3.Connection, limit: int = 252) -> list[
 
 def log_signal(conn: sqlite3.Connection, sig: dict[str, Any]) -> str:
     ts, sid, prop = sig.get("created_at_ist") or now_ist().isoformat(timespec="seconds"), sig["signal_id"], sig.get("proposed_structure_json", sig.get("candidate"))
-    conn.execute("INSERT OR REPLACE INTO signals_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (sid, ts, sig.get("trade_date", ts[:10]), sig.get("track", "TRACK_A_NIFTY_1H"), sig.get("candle_close_ts_ist"), sig.get("symbol", "NIFTY"), sig.get("setup_type", "NO_SETUP"), sig.get("direction"), int(bool(sig.get("stage1_passed", 0))), sig["stage1_verdict"], float(sig.get("confluence_score", 0.0)), _jdump(sig.get("hard_gate_fails_json", sig.get("veto_codes", [])), "[]"), _jdump(sig.get("score_breakdown_json", sig.get("score_breakdown", {})), "{}"), _jdump(prop, "null") if prop is not None else None, sig.get("idempotency_key"), sig.get("delivery_status", "NONE"), sig.get("delivery_updated_at_ist"), sig.get("playbook_version", "1.0")))
+    sql = """INSERT INTO signals_log VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(signal_id) DO UPDATE SET created_at_ist=excluded.created_at_ist, setup_type=excluded.setup_type,
+        direction=excluded.direction, stage1_passed=excluded.stage1_passed, stage1_verdict=excluded.stage1_verdict,
+        confluence_score=excluded.confluence_score, hard_gate_fails_json=excluded.hard_gate_fails_json,
+        score_breakdown_json=excluded.score_breakdown_json, proposed_structure_json=excluded.proposed_structure_json,
+        idempotency_key=COALESCE(signals_log.idempotency_key, excluded.idempotency_key),
+        delivery_status=CASE WHEN signals_log.delivery_status IN ('RESERVED','SENT','FAILED') THEN signals_log.delivery_status ELSE excluded.delivery_status END,
+        delivery_updated_at_ist=COALESCE(signals_log.delivery_updated_at_ist, excluded.delivery_updated_at_ist)"""
+    conn.execute(sql, (sid, ts, sig.get("trade_date", ts[:10]), sig.get("track", "TRACK_A_NIFTY_1H"), sig.get("candle_close_ts_ist"), sig.get("symbol", "NIFTY"), sig.get("setup_type", "NO_SETUP"), sig.get("direction"), int(bool(sig.get("stage1_passed", 0))), sig["stage1_verdict"], float(sig.get("confluence_score", 0.0)), _jdump(sig.get("hard_gate_fails_json", sig.get("veto_codes", [])), "[]"), _jdump(sig.get("score_breakdown_json", sig.get("score_breakdown", {})), "{}"), _jdump(prop, "null") if prop is not None else None, sig.get("idempotency_key"), sig.get("delivery_status", "NONE"), sig.get("delivery_updated_at_ist"), sig.get("playbook_version", "1.0")))
     conn.commit(); return sid
 
 def reserve_dispatch(conn: sqlite3.Connection, idempotency_key: str, signal_id: str | None = None) -> tuple[bool, str]:
