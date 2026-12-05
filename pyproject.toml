@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thinking-partner"
+version = "0.1.0"
+description = "Lean read-only NSE NIFTY 50 monthly credit spread & EOD Bhavcopy CLI for Instinct"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0"]
+
+[project.scripts]
+tp = "thinking_partner.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

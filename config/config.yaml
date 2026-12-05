@@ -1,0 +1,120 @@
+schema_version: "1.0"
+
+paths:
+  db_path: "data/trading.db"
+  state_path: "data/state.json"
+  locks_dir: "data/locks"
+  nifty500_list_path: "config/nifty500_list.csv"
+
+broker:
+  adapter: "kotak_neo"
+  session_file: "data/session.json"
+  min_call_interval_sec: 2.5
+  max_quotes_per_batch: 50
+  on_rate_limit: "STOP"
+  quote_retry_delay_sec: 30
+  quote_max_retries: 1
+  candle_settle_buffer_sec: 15
+  http_timeout_sec: 10
+  scrip_master_urls:
+    nse_fo: ""
+    nse_cm: ""
+
+market:
+  timezone: "Asia/Kolkata"
+  expiries: ["M1_MONTHLY", "M2_MONTHLY"]
+  min_entry_dte_cal: 15.0
+  strike_step_pts: 100
+  adaptive_band_min_pts: 1600
+  adaptive_band_max_pts: 2200
+  risk_free_rate: 0.065
+  eval_slots_ist: ["10:15", "11:15", "12:15", "13:15", "14:15", "15:15"]
+  allow_1515_new_entries: false
+  holidays_2026:
+    - "2026-01-26"
+    - "2026-03-03"
+    - "2026-03-26"
+    - "2026-03-31"
+    - "2026-04-03"
+    - "2026-04-14"
+    - "2026-05-01"
+    - "2026-05-28"
+    - "2026-06-26"
+    - "2026-09-14"
+    - "2026-10-02"
+    - "2026-10-20"
+    - "2026-11-10"
+    - "2026-11-24"
+    - "2026-12-25"
+
+risk:
+  max_payoff_loss_inr: 16000.0
+  max_concurrent_spreads: 2
+  max_same_direction: 1
+  stt_sell_rate: 0.0015
+  brokerage_roundtrip_inr: 80.0
+
+strategy:
+  vol_regimes:
+    vix_floor: 10.5
+    vix_low_upper: 13.5
+    vix_goldilocks_upper: 20.0
+    vix_elevated_upper: 26.0
+    vix_intraday_spike_pct: 15.0
+  delta_bands:
+    LOW_VOL:
+      min: 0.18
+      ideal: 0.22
+      max: 0.27
+      widths: [200, 100, 300]
+      cwr_min: 0.12
+      min_credit_pts: 22.0
+    GOLDILOCKS_SELL:
+      min: 0.15
+      ideal: 0.20
+      max: 0.25
+      widths: [200, 300, 100]
+      cwr_min: 0.12
+      min_credit_pts: 24.0
+    ELEVATED_VOL:
+      min: 0.12
+      ideal: 0.16
+      max: 0.20
+      widths: [200, 300, 100]
+      cwr_min: 0.105
+      min_credit_pts: 22.0
+  em_cushion_mult: 0.70
+  em_cushion_mult_elevated: 0.85
+  min_rom_cycle: 0.035
+  min_rom_ann: 0.38
+  min_total_score: 72
+  pillar_floors:
+    regime: 12
+    ta_1h: 14
+    oc_hourly: 20
+    econ: 8
+  min_snapshots_today: 2
+  quadrant_oi_chg_1h_pct: 0.015
+  quadrant_min_delta_lots: 500
+  wall_unwind_veto_1h_pct: -0.05
+
+watchdog:
+  stop_buyback_multiple: 2.0
+  orange_buyback_multiple: 1.65
+  amber_buyback_multiple: 1.35
+  profit_target_capture_pct: 0.55
+  fast_profit_capture_pct: 0.40
+  fast_profit_window_days: 5
+  short_delta_amber: 0.32
+  short_delta_orange: 0.40
+  short_delta_red: 0.50
+  wall_unwind_orange_1h_pct: -0.08
+  wall_unwind_red_1h_pct: -0.14
+  time_exit_orange_dte_cal: 7.0
+  time_exit_red_dte_cal: 5.0
+
+storage:
+  retention_days: 365
+  min_history_trading_days: 220
+  max_active_notes: 40
+  max_injected_notes: 3

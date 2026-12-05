@@ -1,0 +1,20 @@
+# Secrets & runtime state (NEVER commit)
+.env
+.env.*
+*session*.json
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# Archives & temporary outputs
+*.zip
+*.log
