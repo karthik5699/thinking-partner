@@ -22,7 +22,7 @@ EXIT_SESSION_REQUIRED = 20
 EXIT_RATE_LIMITED = 25
 EXIT_DEGRADED = 30
 EXIT_ERROR = 40
-_SECRET_PAT = re.compile(r"(token|secret|mpin|password|sid|auth|totp)=([^\s,&'\"]+)", re.I)
+_SECRET_PAT = re.compile(r"(token|secret|mpin|password|sid|auth|totp|consumer_key|mobile_number|mobile|ucc)=([^\s,&'\"]+)", re.I)
 
 
 def find_config_path(config_path: str | Path | None = None) -> Path:
@@ -59,10 +59,27 @@ def now_ist(as_of: str | None = None) -> datetime:
     return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
 
 
+def _holiday_set(cfg: dict[str, Any]) -> tuple[set[str], set[int] | None]:
+    mkt = cfg.get("market", {})
+    raw = mkt.get("holidays", mkt.get("holidays_2026", []))
+    if isinstance(raw, dict):
+        years = {int(y) for y in raw}
+        dates = {str(d) for vals in raw.values() for d in (vals or [])}
+        return dates, years
+    return {str(d) for d in (raw or [])}, None
+
+
+def holiday_calendar_warning(day: date, cfg: dict[str, Any]) -> str | None:
+    _, years = _holiday_set(cfg)
+    if years is not None and day.year not in years:
+        return f"HOLIDAY_CALENDAR_MISSING_YEAR:{day.year}"
+    return None
+
+
 def is_trading_day(day: date, cfg: dict[str, Any]) -> tuple[bool, str]:
     if day.weekday() >= 5:
         return False, "WEEKEND"
-    holidays = set(cfg.get("market", {}).get("holidays_2026", []))
+    holidays, _ = _holiday_set(cfg)
     if day.isoformat() in holidays:
         return False, "NSE_HOLIDAY"
     return True, "TRADING_DAY"

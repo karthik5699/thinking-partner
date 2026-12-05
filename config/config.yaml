@@ -8,6 +8,7 @@ paths:
 
 broker:
   adapter: "kotak_neo"
+  environment: "prod"
   session_file: "data/session.json"
   min_call_interval_sec: 2.5
   max_quotes_per_batch: 50
@@ -16,9 +17,6 @@ broker:
   quote_max_retries: 1
   candle_settle_buffer_sec: 15
   http_timeout_sec: 10
-  scrip_master_urls:
-    nse_fo: ""
-    nse_cm: ""
 
 market:
   timezone: "Asia/Kolkata"
@@ -30,22 +28,37 @@ market:
   risk_free_rate: 0.065
   eval_slots_ist: ["10:15", "11:15", "12:15", "13:15", "14:15", "15:15"]
   allow_1515_new_entries: false
-  holidays_2026:
-    - "2026-01-26"
-    - "2026-03-03"
-    - "2026-03-26"
-    - "2026-03-31"
-    - "2026-04-03"
-    - "2026-04-14"
-    - "2026-05-01"
-    - "2026-05-28"
-    - "2026-06-26"
-    - "2026-09-14"
-    - "2026-10-02"
-    - "2026-10-20"
-    - "2026-11-10"
-    - "2026-11-24"
-    - "2026-12-25"
+  # NSE Equity & F&O weekday holidays keyed by year.
+  # 2027 list is tentative; confirm against official NSE circular when published and append 2028+ below.
+  holidays:
+    2026:
+      - "2026-01-26"
+      - "2026-03-03"
+      - "2026-03-26"
+      - "2026-03-31"
+      - "2026-04-03"
+      - "2026-04-14"
+      - "2026-05-01"
+      - "2026-05-28"
+      - "2026-06-26"
+      - "2026-09-14"
+      - "2026-10-02"
+      - "2026-10-20"
+      - "2026-11-10"
+      - "2026-11-24"
+      - "2026-12-25"
+    2027:
+      - "2027-01-26"
+      - "2027-03-10"
+      - "2027-03-23"
+      - "2027-03-26"
+      - "2027-04-14"
+      - "2027-04-15"
+      - "2027-04-19"
+      - "2027-05-17"
+      - "2027-06-15"
+      - "2027-10-29"
+      - "2027-11-01"
 
 risk:
   max_payoff_loss_inr: 16000.0
