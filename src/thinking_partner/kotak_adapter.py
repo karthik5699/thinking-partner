@@ -1,7 +1,7 @@
-"""Strictly read-only Kotak Neo adapter (2.5s pacing, 429 stop, 30s single retry, monthly only)."""
+"""Strictly read-only Kotak Neo adapter via neo_api_client SDK (2.5s pacing, 429 stop, 30s single retry)."""
 from __future__ import annotations
 import csv, io, json, os, re, time, urllib.error, urllib.request
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Sequence
 from thinking_partner.config import IST, file_lock, resolve_path
@@ -11,15 +11,26 @@ _MONTHS = {"JAN": 1, "FEB": 2, "MAR": 3, "APR": 4, "MAY": 5, "JUN": 6, "JUL": 7,
 _MONTHLY_SYM = re.compile(r"^NIFTY(\d{2})([A-Z]{3})(\d+)(CE|PE)$")
 _MONTHLY_FUT = re.compile(r"^NIFTY(\d{2})([A-Z]{3})FUT$")
 
+
 class SessionRequiredError(RuntimeError): pass
 class RateLimitError(RuntimeError): pass
 class QuoteFetchError(RuntimeError): pass
+
 
 def _pos_price(val: Any) -> float | None:
     if val is None or val == "": return None
     try: f = float(val)
     except (TypeError, ValueError): return None
     return f if f > 0.0 and f == f else None
+
+
+def _norm_ts(raw: Any) -> str:
+    s = str(raw).strip()
+    if len(s) >= 5 and s[-5] in ("+", "-") and s[-4:].isdigit():
+        s = f"{s[:-2]}:{s[-2:]}"
+    dt = datetime.fromisoformat(s)
+    return (dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)).isoformat(timespec="seconds")
+
 
 def load_session(session_file: Path | str, today_str: str, require_verified: bool = False) -> dict[str, Any]:
     path = Path(session_file)
@@ -32,17 +43,53 @@ def load_session(session_file: Path | str, today_str: str, require_verified: boo
         raise SessionRequiredError("Daily broker session not verified with live quotes.")
     return data
 
+
+def _write_session(session_file: Path, payload: dict[str, Any]) -> None:
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = session_file.with_suffix(".tmp")
+    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    try: os.write(fd, json.dumps(payload, indent=2).encode("utf-8"))
+    finally: os.close(fd)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, session_file)
+
+
 def mark_session_verified(session_file: Path | str, verified: bool, ts_ist: str) -> dict[str, Any]:
     path = Path(session_file)
     if not path.exists(): raise SessionRequiredError("Cannot verify missing session file.")
     data = json.loads(path.read_text(encoding="utf-8"))
     data["verified"], data["verified_at_ist"] = bool(verified), ts_ist
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(str(tmp), os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    try: os.write(fd, json.dumps(data, indent=2).encode("utf-8"))
-    finally: os.close(fd)
-    os.replace(tmp, path)
+    _write_session(path, data)
     return data
+
+
+def _make_sdk_client(cfg: dict[str, Any], session: dict[str, Any] | None = None, require_consumer_key: bool = True) -> Any:
+    ckey = os.environ.get("KOTAK_CONSUMER_KEY") or (session or {}).get("consumer_key")
+    if require_consumer_key and not ckey:
+        raise SessionRequiredError("KOTAK_CONSUMER_KEY not set in environment.")
+    try: from neo_api_client import NeoAPI
+    except ImportError as exc: raise QuoteFetchError("neo_api_client SDK not installed.") from exc
+    return NeoAPI(environment=cfg.get("broker", {}).get("environment", "prod"), consumer_key=ckey)
+
+
+def totp_login_once(cfg: dict[str, Any], session_file: Path | str, totp: str, ts_ist: datetime, sdk_client: Any = None) -> dict[str, Any]:
+    code = (totp or "").strip()
+    if not re.fullmatch(r"\d{6}", code):
+        raise SessionRequiredError("Invalid 6-digit TOTP format.")
+    mobile, ucc = os.environ.get("KOTAK_MOBILE", "").strip(), os.environ.get("KOTAK_UCC", "").strip()
+    if not mobile or not ucc:
+        raise SessionRequiredError("KOTAK_MOBILE and KOTAK_UCC must be set in environment.")
+    client = sdk_client or _make_sdk_client(cfg, require_consumer_key=True)
+    try:
+        resp = client.totp_login(mobile_number=mobile, ucc=ucc, totp=code)
+    except Exception as exc:
+        raise SessionRequiredError("Kotak totp_login failed (single attempt; no retries).") from exc
+    if isinstance(resp, dict) and (str(resp.get("status", "")).lower() == "error" or resp.get("error") or resp.get("errMsg")):
+        raise SessionRequiredError("Kotak totp_login rejected (single attempt; no retries).")
+    payload = {"session_date": ts_ist.date().isoformat(), "logged_in_at_ist": ts_ist.isoformat(timespec="seconds"), "verified": False, "auth_mode": "totp_login_only"}
+    _write_session(Path(session_file), payload)
+    return payload
+
 
 def _decode_expiry(raw_val: Any, trd_sym: str) -> date | None:
     s = "" if raw_val is None else str(raw_val).strip()
@@ -56,6 +103,7 @@ def _decode_expiry(raw_val: Any, trd_sym: str) -> date | None:
         if alt.year % 100 == int(m.group(1)) and alt.month == _MONTHS[m.group(2)]: return alt
     return dt
 
+
 def _default_http_get(url: str, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:
@@ -63,12 +111,13 @@ def _default_http_get(url: str, headers: dict[str, str], timeout: float) -> tupl
     except urllib.error.HTTPError as exc:
         return int(exc.code), exc.read() if exc.fp else b""
 
-class KotakAdapter:
-    """Strictly read-only market-data adapter with global 2.5s pacing and 429 hard stop."""
 
-    def __init__(self, cfg: dict[str, Any], sample_dir: Path | str | None = None, http_fn: Callable[[str, dict[str, str], float], tuple[int, bytes]] | None = None, sleep_fn: Callable[[float], None] = time.sleep, monotonic_fn: Callable[[], float] = time.monotonic) -> None:
+class KotakAdapter:
+    """Strictly read-only SDK market-data adapter with 2.5s pacing and 429 hard stop."""
+
+    def __init__(self, cfg: dict[str, Any], sample_dir: Path | str | None = None, sdk_client: Any = None, http_fn: Callable[[str, dict[str, str], float], tuple[int, bytes]] | None = None, sleep_fn: Callable[[float], None] = time.sleep, monotonic_fn: Callable[[], float] = time.monotonic) -> None:
         b = cfg.get("broker", {})
-        self.cfg, self.sample_dir = cfg, Path(sample_dir) if sample_dir else None
+        self.cfg, self.sample_dir, self._sdk_client = cfg, Path(sample_dir) if sample_dir else None, sdk_client
         self._http_fn, self._sleep, self._monotonic = http_fn or _default_http_get, sleep_fn, monotonic_fn
         self.min_interval = float(b.get("min_call_interval_sec", 2.5))
         self.batch_size = int(b.get("max_quotes_per_batch", 50))
@@ -92,14 +141,35 @@ class KotakAdapter:
                 except ValueError: pass
             ts_file.write_text(f"{now:.6f}", encoding="utf-8")
 
-    def _http_get(self, url: str, headers: dict[str, str] | None = None) -> bytes:
+    def _http_get(self, url: str) -> bytes:
         self._pace()
-        try: code, body = self._http_fn(url, headers or {"User-Agent": "thinking-partner/0.1"}, self.timeout)
+        try: code, body = self._http_fn(url, {"User-Agent": "thinking-partner/0.1"}, self.timeout)
         except Exception as exc: raise QuoteFetchError(f"HTTP error: {exc}") from exc
         if code == 429: raise RateLimitError("HTTP 429 rate limit received; stopping immediately.")
         if code in (401, 403): raise SessionRequiredError(f"Broker session unauthorized (HTTP {code}).")
-        if code >= 400: raise QuoteFetchError(f"HTTP {code} from broker endpoint.")
+        if code >= 400: raise QuoteFetchError(f"HTTP {code} from broker CSV URL.")
         return body
+
+    def _call_sdk(self, method_name: str, session: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+        client = self._sdk_client or _make_sdk_client(self.cfg, session=session, require_consumer_key=True)
+        self._sdk_client = client
+        self._pace()
+        try:
+            res = getattr(client, method_name)(**kwargs)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "429" in msg or "rate limit" in msg or "too many" in msg:
+                raise RateLimitError("HTTP 429 rate limit from Kotak SDK; stopping immediately.") from exc
+            if "401" in msg or "403" in msg or "unauthor" in msg:
+                raise SessionRequiredError("Kotak SDK unauthorized.") from exc
+            raise QuoteFetchError(f"Kotak SDK {method_name} error: {exc}") from exc
+        if isinstance(res, dict):
+            code, err = int(res.get("code") or res.get("status_code") or 0), str(res.get("error") or res.get("errMsg") or res.get("message") or "").lower()
+            if code == 429 or "429" in err or "rate limit" in err or "too many" in err:
+                raise RateLimitError("HTTP 429 rate limit from Kotak SDK; stopping immediately.")
+            if code in (401, 403) or "unauthor" in err:
+                raise SessionRequiredError(f"Kotak SDK unauthorized (code={code}).")
+        return res
 
     def verify_oi_unit_mode(self, raw_ois: Sequence[int], lot_size: int) -> str:
         nz = [int(x) for x in raw_ois if x and int(x) > 0]
@@ -107,23 +177,43 @@ class KotakAdapter:
             self.oi_unit_mode = "units" if sum(x % lot_size == 0 for x in nz) / len(nz) >= 0.90 else "contracts"
         return self.oi_unit_mode
 
-    def fetch_scrip_master(self, trade_date: date) -> list[dict[str, Any]]:
-        if self.sample_dir: raw_text = (self.sample_dir / "scrip_master.csv").read_text(encoding="utf-8")
-        else:
-            url = self.cfg.get("broker", {}).get("scrip_master_urls", {}).get("nse_fo", "")
-            if not url: raise QuoteFetchError("broker.scrip_master_urls.nse_fo not configured.")
-            raw_text = self._http_get(url).decode("utf-8", errors="replace")
-        futs, opts, idxs = [], [], []
-        for raw_row in csv.DictReader(io.StringIO(raw_text)):
-            r = {k.strip().rstrip(";"): (v.strip() if v else "") for k, v in raw_row.items() if k}
+    @staticmethod
+    def _extract_csv_url(res: Any, segment: str) -> str:
+        if isinstance(res, str) and res.startswith("http"): return res
+        if isinstance(res, dict):
+            for k in ("url", "file_path", "filePath", "data"):
+                if isinstance(res.get(k), str) and res[k].startswith("http"): return res[k]
+            for p in res.get("filesPaths") or []:
+                if isinstance(p, str) and segment in p: return p
+        raise QuoteFetchError(f"Unexpected scrip_master response for {segment}.")
+
+    def _read_segment_csv(self, segment: str, session: dict[str, Any] | None) -> str:
+        if self.sample_dir:
+            split_p = self.sample_dir / f"scrip_master_{segment}.csv"
+            if split_p.exists(): return split_p.read_text(encoding="utf-8")
+            legacy = self.sample_dir / "scrip_master.csv"
+            if legacy.exists(): return legacy.read_text(encoding="utf-8")
+            raise QuoteFetchError(f"Missing fixture {split_p.name}")
+        url = self._extract_csv_url(self._call_sdk("scrip_master", session=session, exchange_segment=segment), segment)
+        return self._http_get(url).decode("utf-8", errors="replace")
+
+    def fetch_scrip_master(self, trade_date: date, session: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        cm_text, fo_text = self._read_segment_csv("nse_cm", session), self._read_segment_csv("nse_fo", session)
+        idxs, futs, opts = [], [], []
+        for raw in csv.DictReader(io.StringIO(cm_text)):
+            r = {k.strip().rstrip(";"): (v.strip() if v else "") for k, v in raw.items() if k}
             sym, trd = r.get("pSymbolName") or r.get("symbol") or "", r.get("pTrdSymbol") or r.get("trading_symbol") or ""
-            inst, tok = r.get("pInstType") or r.get("instrument_type") or "", r.get("pSymbol") or r.get("instrument_token") or trd
-            seg, lot = r.get("pExchSeg") or r.get("exchange_segment") or "nse_fo", int(float(r.get("lLotSize") or r.get("lot_size") or 65))
+            tok = r.get("pSymbol") or r.get("instrument_token") or trd
             if sym.lower() == "nifty 50" or trd in ("Nifty 50", "NIFTY_SPOT"):
                 idxs.append({"canonical_id": "NIFTY_SPOT", "broker_token": tok or "Nifty 50", "segment": "nse_cm", "trading_symbol": trd or "Nifty 50", "instrument_type": "INDEX", "lot_size": 1})
             elif sym.lower() == "india vix" or trd in ("India VIX", "INDIA_VIX"):
                 idxs.append({"canonical_id": "INDIA_VIX", "broker_token": tok or "India VIX", "segment": "nse_cm", "trading_symbol": trd or "India VIX", "instrument_type": "INDEX", "lot_size": 1})
-            elif sym == "NIFTY" and inst in ("FUTIDX", "OPTIDX"):
+        for raw in csv.DictReader(io.StringIO(fo_text)):
+            r = {k.strip().rstrip(";"): (v.strip() if v else "") for k, v in raw.items() if k}
+            sym, trd = r.get("pSymbolName") or r.get("symbol") or "", r.get("pTrdSymbol") or r.get("trading_symbol") or ""
+            inst, tok = r.get("pInstType") or r.get("instrument_type") or "", r.get("pSymbol") or r.get("instrument_token") or trd
+            seg, lot = r.get("pExchSeg") or r.get("exchange_segment") or "nse_fo", int(float(r.get("lLotSize") or r.get("lot_size") or 65))
+            if sym == "NIFTY" and inst in ("FUTIDX", "OPTIDX"):
                 exp = _decode_expiry(r.get("lExpiryDate") or r.get("expiry_date"), trd)
                 if not exp or exp < trade_date: continue
                 if inst == "FUTIDX":
@@ -165,7 +255,7 @@ class KotakAdapter:
         ask_r = raw.get("ask", depth.get("sell", [{}])[0].get("price") if depth.get("sell") else None)
         ltp, bid, ask = _pos_price(raw.get("ltp")), _pos_price(bid_r), _pos_price(ask_r)
         missing = ltp is None or (inst.get("instrument_type") == "OPTIDX" and (bid is None or ask is None))
-        raw_oi = int(float(raw.get("oi_qty", raw.get("oi", raw.get("open_interest", 0))) or 0))
+        raw_oi = int(float(raw.get("open_int", raw.get("oi_qty", raw.get("open_interest", raw.get("oi", 0)))) or 0))
         oi_qty = raw_oi * lot if self.oi_unit_mode == "contracts" and lot > 1 and "oi_qty" not in raw else raw_oi
         oi_c = int(raw["oi_contracts"]) if "oi_contracts" in raw else (oi_qty // lot if lot > 1 else oi_qty)
         qstatus = "MISSING_PRICE" if missing and raw.get("quote_status", "OK") == "OK" else raw.get("quote_status", "OK")
@@ -184,15 +274,15 @@ class KotakAdapter:
                 quotes[inst["canonical_id"]] = q
                 if w: warnings.append(w)
             return quotes, warnings
-        base_url, hdrs = (session or {}).get("base_url", "").rstrip("/"), {"Authorization": (session or {}).get("token", ""), "Sid": (session or {}).get("sid", "")}
         for i in range(0, len(instruments), self.batch_size):
             pending = list(instruments[i : i + self.batch_size])
             for attempt in range(self.max_retries + 1):
-                query = ",".join(f"{x.get('segment', 'nse_fo')}|{x['broker_token']}" for x in pending)
-                try: payload = json.loads(self._http_get(f"{base_url}/script-details/1.0/quotes/neosymbol/{query}/all", hdrs).decode("utf-8"))
-                except RateLimitError: raise
+                tokens = [{"instrument_token": str(x["broker_token"]), "exchange_segment": x.get("segment", "nse_fo")} for x in pending]
+                try: payload = self._call_sdk("quotes", session=session, instrument_tokens=tokens, quote_type="all")
+                except (RateLimitError, SessionRequiredError): raise
                 except QuoteFetchError: payload = None
-                by_tok = {str(it.get("exchange_token") or it.get("display_symbol") or ""): it for it in (payload or []) if isinstance(it, dict)}
+                rows = payload.get("message", payload.get("data", [])) if isinstance(payload, dict) else (payload or [])
+                by_tok = {str(it.get("exchange_token") or it.get("display_symbol") or it.get("instrument_token") or ""): it for it in rows if isinstance(it, dict)}
                 retry_list = []
                 for inst in pending:
                     q, _ = self._norm_quote(inst, by_tok.get(str(inst["broker_token"])) or by_tok.get(str(inst.get("trading_symbol", ""))))
@@ -203,16 +293,24 @@ class KotakAdapter:
                 self._sleep(self.retry_delay); pending = retry_list
         return quotes, warnings
 
-    def fetch_1h_candles(self, as_of_dt: datetime, session: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    def fetch_1h_candles(self, as_of_dt: datetime, session: dict[str, Any] | None = None, fut_near_token: str | None = None, spot_token: str = "Nifty 50") -> list[dict[str, Any]]:
         if self.sample_dir:
             raw = json.loads((self.sample_dir / "candles_1h.json").read_text(encoding="utf-8"))
             rows = raw if isinstance(raw, list) else raw.get("candles", [c for v in raw.values() if isinstance(v, list) for c in v])
             cutoff = as_of_dt.isoformat(timespec="seconds")
             return [{**c, "open": (o := _pos_price(c.get("open"))), "high": (h := _pos_price(c.get("high"))), "low": (l := _pos_price(c.get("low"))), "close": (cl := _pos_price(c.get("close"))), "quality": "MISSING_PRICE" if None in (o, h, l, cl) else c.get("quality", "OK")} for c in rows if str(c.get("candle_close_ts_ist", "")) <= cutoff]
-        base_url, hdrs, out = (session or {}).get("base_url", "").rstrip("/"), {"Authorization": (session or {}).get("token", ""), "Sid": (session or {}).get("sid", "")}, []
-        for ikey, tok in (("NIFTY_SPOT", "nse_cm|Nifty 50"), ("NIFTY_FUT_NEAR", "nse_fo|NIFTY_FUT_NEAR")):
-            items = json.loads(self._http_get(f"{base_url}/charts/v1/scrip/history?neosymbol={tok}&interval=60min&to={as_of_dt.date().isoformat()}", hdrs).decode("utf-8"))
-            for c in (items if isinstance(items, list) else items.get("candles", [])):
-                o, h, l, cl = _pos_price(c.get("open")), _pos_price(c.get("high")), _pos_price(c.get("low")), _pos_price(c.get("close"))
-                out.append({"instrument_key": ikey, "candle_open_ts_ist": c["candle_open_ts_ist"], "candle_close_ts_ist": c["candle_close_ts_ist"], "trade_date": c["candle_open_ts_ist"][:10], "duration_min": int(c.get("duration_min", 60)), "is_stub": int(bool(c.get("is_stub", 0))), "open": o, "high": h, "low": l, "close": cl, "volume": int(c.get("volume") or 0), "oi_qty": c.get("oi_qty"), "source": "broker_60m", "quality": "MISSING_PRICE" if None in (o, h, l, cl) else "OK"})
+        from_d, to_d, out = (as_of_dt.date() - timedelta(days=10)).isoformat(), as_of_dt.date().isoformat(), []
+        targets = [("NIFTY_SPOT", f"nse_cm|{spot_token}")] + ([("NIFTY_FUT_NEAR", f"nse_fo|{fut_near_token}")] if fut_near_token else [])
+        for ikey, neosym in targets:
+            resp = self._call_sdk("historical_data", session=session, neosymbol=neosym, interval="60min", from_date=from_d, to_date=to_d)
+            candles = resp.get("data", {}).get("candles", resp.get("candles", [])) if isinstance(resp, dict) else (resp or [])
+            for row in candles:
+                if isinstance(row, (list, tuple)) and len(row) >= 6:
+                    open_ts = _norm_ts(row[0])
+                    dt_open = datetime.fromisoformat(open_ts)
+                    stub = int(dt_open.hour == 15 and dt_open.minute == 15)
+                    dur = 15 if stub else 60
+                    close_ts = (dt_open + timedelta(minutes=dur)).isoformat(timespec="seconds")
+                    o, h, l, cl = _pos_price(row[1]), _pos_price(row[2]), _pos_price(row[3]), _pos_price(row[4])
+                    out.append({"instrument_key": ikey, "candle_open_ts_ist": open_ts, "candle_close_ts_ist": close_ts, "trade_date": open_ts[:10], "duration_min": dur, "is_stub": stub, "open": o, "high": h, "low": l, "close": cl, "volume": int(float(row[5] or 0)), "oi_qty": int(float(row[6])) if len(row) > 6 and row[6] is not None else None, "source": "broker_60m", "quality": "MISSING_PRICE" if None in (o, h, l, cl) else "OK"})
         return out

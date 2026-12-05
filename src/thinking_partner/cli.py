@@ -33,6 +33,17 @@ def _collect_oc(adapter: KotakAdapter, sm: list[dict[str, Any]], ts: datetime, s
     return rows, quotes, warns
 
 
+def _cmd_auth_login(args: argparse.Namespace, cfg: dict[str, Any], ts: datetime, sdir: Path | None, conn: Any) -> tuple[int, dict[str, Any]]:
+    totp = args.totp if args.totp is not None else sys.stdin.readline().strip()
+    if args.dry_run:
+        if not totp.isdigit() or len(totp) != 6:
+            return config.EXIT_SESSION_REQUIRED, config.make_envelope("auth-login", ts, True, "SESSION_REQUIRED", "PROMPT_USER_LOGIN", errors=["Invalid 6-digit TOTP format."])
+        return config.EXIT_OK, config.make_envelope("auth-login", ts, True, "OK", "SILENT_EXIT", {"logged_in": False, "auth_mode": "totp_login_only"})
+    spath = _session_path(cfg, sdir)
+    kotak_adapter.totp_login_once(cfg, spath, totp, ts)
+    return config.EXIT_OK, config.make_envelope("auth-login", ts, False, "OK", "SILENT_EXIT", {"logged_in": True, "session_date": ts.date().isoformat(), "verified": False, "auth_mode": "totp_login_only"})
+
+
 def _cmd_auth_verify(args: argparse.Namespace, cfg: dict[str, Any], ts: datetime, sdir: Path | None, conn: Any) -> tuple[int, dict[str, Any]]:
     spath = _session_path(cfg, sdir)
     session = kotak_adapter.load_session(spath, ts.date().isoformat(), require_verified=False)
@@ -53,24 +64,29 @@ def _cmd_auth_verify(args: argparse.Namespace, cfg: dict[str, Any], ts: datetime
 
 def _cmd_premarket(args: argparse.Namespace, cfg: dict[str, Any], ts: datetime, sdir: Path | None, conn: Any) -> tuple[int, dict[str, Any]]:
     td = ts.date().isoformat()
-    kotak_adapter.load_session(_session_path(cfg, sdir), td, require_verified=False)
+    sess = kotak_adapter.load_session(_session_path(cfg, sdir), td, require_verified=False)
     adapter = KotakAdapter(cfg, sample_dir=sdir)
-    exps = adapter.get_active_monthly_expiries(adapter.fetch_scrip_master(ts.date()), ts)
+    exps = adapter.get_active_monthly_expiries(adapter.fetch_scrip_master(ts.date(), session=sess), ts)
     vix_hist, idem = db.load_vix_history(conn), f"premarket:{td}"
+    cal_warn = config.holiday_calendar_warning(ts.date(), cfg)
+    warns = [cal_warn] if cal_warn else []
     if not args.dry_run:
         ok, rstat = db.reserve_dispatch(conn, idem)
         if not ok:
-            return config.EXIT_LOCKED, config.make_envelope("premarket", ts, args.dry_run, "SKIPPED", "SILENT_EXIT", {"reason": rstat}, idempotency_key=idem)
+            return config.EXIT_LOCKED, config.make_envelope("premarket", ts, args.dry_run, "SKIPPED", "SILENT_EXIT", {"reason": rstat}, idempotency_key=idem, warnings=warns)
     data = {"expiries": exps, "vix_latest": vix_hist[-1] if vix_hist else None, "breadth": engine.compute_breadth_regime(conn, cfg), "open_positions": db.get_open_positions(conn), "journal_notes": db.get_active_notes(conn, limit=int(cfg["storage"]["max_injected_notes"]))}
-    return config.EXIT_OK, config.make_envelope("premarket", ts, args.dry_run, "OK", "RELAY_PREMARKET", data, idempotency_key=idem)
+    return config.EXIT_OK, config.make_envelope("premarket", ts, args.dry_run, "OK", "RELAY_PREMARKET", data, idempotency_key=idem, warnings=warns)
 
 
 def _cmd_collect_oc(args: argparse.Namespace, cfg: dict[str, Any], ts: datetime, sdir: Path | None, conn: Any) -> tuple[int, dict[str, Any]]:
     session = kotak_adapter.load_session(_session_path(cfg, sdir), ts.date().isoformat(), require_verified=True)
     adapter, slot = KotakAdapter(cfg, sample_dir=sdir), args.slot or ("15:30" if args.eod_close else ts.strftime("%H:%M"))
-    rows, _, warns = _collect_oc(adapter, adapter.fetch_scrip_master(ts.date()), ts, slot, session)
+    sm = adapter.fetch_scrip_master(ts.date(), session=session)
+    rows, _, warns = _collect_oc(adapter, sm, ts, slot, session)
     written = 0 if args.dry_run else db.upsert_oc_rows(conn, rows)
-    stubs = 0 if (args.dry_run or not args.eod_close) else db.upsert_candles_1h(conn, [c for c in adapter.fetch_1h_candles(ts, session) if c.get("is_stub")])
+    fut_tok = next((x["broker_token"] for x in sm if x.get("canonical_id") == "NIFTY_FUT_NEAR"), None)
+    spot_tok = next((x["broker_token"] for x in sm if x.get("canonical_id") == "NIFTY_SPOT"), "Nifty 50")
+    stubs = 0 if (args.dry_run or not args.eod_close) else db.upsert_candles_1h(conn, [c for c in adapter.fetch_1h_candles(ts, session, fut_near_token=fut_tok, spot_token=spot_tok) if c.get("is_stub")])
     return config.EXIT_OK, config.make_envelope("collect-oc", ts, args.dry_run, "OK", "SILENT_EXIT", {"slot": slot, "rows_collected": len(rows), "rows_written": written, "stub_bars_written": stubs}, warnings=warns)
 
 
@@ -81,8 +97,11 @@ def _cmd_scan_1h(args: argparse.Namespace, cfg: dict[str, Any], ts: datetime, sd
         td, ts_iso = ts.date().isoformat(), ts.isoformat(timespec="seconds")
         session = kotak_adapter.load_session(_session_path(cfg, sdir), td, require_verified=True)
         adapter = KotakAdapter(cfg, sample_dir=sdir)
-        oc_now, quotes, warns = _collect_oc(adapter, adapter.fetch_scrip_master(ts.date()), ts, args.slot, session)
-        cands = adapter.fetch_1h_candles(ts, session)
+        sm = adapter.fetch_scrip_master(ts.date(), session=session)
+        oc_now, quotes, warns = _collect_oc(adapter, sm, ts, args.slot, session)
+        fut_tok = next((x["broker_token"] for x in sm if x.get("canonical_id") == "NIFTY_FUT_NEAR"), None)
+        spot_tok = next((x["broker_token"] for x in sm if x.get("canonical_id") == "NIFTY_SPOT"), "Nifty 50")
+        cands = adapter.fetch_1h_candles(ts, session, fut_near_token=fut_tok, spot_token=spot_tok)
         if not args.dry_run:
             db.upsert_oc_rows(conn, oc_now); db.upsert_candles_1h(conn, cands)
         prior_ts = [t for t in db.load_oc_timestamps_today(conn, td) if t < ts_iso]
@@ -174,6 +193,7 @@ def build_parser() -> argparse.ArgumentParser:
     root, shared = argparse.ArgumentParser(prog="tp"), argparse.ArgumentParser(add_help=False)
     _add_globals(root, False); _add_globals(shared, True)
     sub = root.add_subparsers(dest="command", required=True)
+    sub.add_parser("auth-login", parents=[shared]).add_argument("--totp", default=None)
     sub.add_parser("auth-verify", parents=[shared]).add_argument("--attempt", choices=("primary", "fallback"), default="primary")
     sub.add_parser("premarket", parents=[shared])
     p_oc = sub.add_parser("collect-oc", parents=[shared]); p_oc.add_argument("--slot", default=None); p_oc.add_argument("--eod-close", action="store_true")
@@ -194,8 +214,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     cfg, ts = config.load_config(args.config), config.now_ist(args.as_of)
     sdir = Path(args.sample_dir).expanduser().resolve() if args.sample_dir else None
-    handlers = {"auth-verify": _cmd_auth_verify, "premarket": _cmd_premarket, "collect-oc": _cmd_collect_oc, "scan-1h": _cmd_scan_1h, "ingest-eod": _cmd_ingest_eod, "log-trade": _cmd_log_trade, "mark-dispatched": _cmd_mark_dispatched, "prune": _cmd_prune}
-    if args.command in ("auth-verify", "premarket", "collect-oc", "scan-1h", "ingest-eod"):
+    handlers = {"auth-login": _cmd_auth_login, "auth-verify": _cmd_auth_verify, "premarket": _cmd_premarket, "collect-oc": _cmd_collect_oc, "scan-1h": _cmd_scan_1h, "ingest-eod": _cmd_ingest_eod, "log-trade": _cmd_log_trade, "mark-dispatched": _cmd_mark_dispatched, "prune": _cmd_prune}
+    if args.command in ("auth-login", "auth-verify", "premarket", "collect-oc", "scan-1h", "ingest-eod"):
         ok_day, reason = config.is_trading_day(ts.date(), cfg)
         if not ok_day:
             print(config.format_output(config.make_envelope(args.command, ts, args.dry_run, "SKIPPED", "SILENT_EXIT", {"reason": reason}), as_text=args.text))
