@@ -21,9 +21,11 @@ cd /path/to/thinking-partner
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e .
+# For live Kotak Neo transport (not needed for offline fixture tests):
+pip install kotak-neo-python
 ```
 
-Only external runtime dependency: `PyYAML>=6.0` (all quant math, Black-76, SQLite, HTTP, and CLI run on Python 3.11 stdlib).
+Runtime dependency: `PyYAML>=6.0` (plus `kotak-neo-python` providing `neo_api_client` for live Kotak `quotes`, `historical_data`, `scrip_master`, and `totp_login`). Set `KOTAK_CONSUMER_KEY`, `KOTAK_MOBILE`, and `KOTAK_UCC` in your shell environment (never in code, config, or chat; no MPIN required). All quant math, Black-76, SQLite, and CLI run on Python 3.11 stdlib.
 
 Verify offline against bundled sample fixtures (`2026-04-08`, zero network calls):
 
@@ -43,6 +45,7 @@ Global flags (accepted before or after the subcommand): `--config <path>`, `--as
 
 | Job | Command | Purpose |
 | :--- | :--- | :--- |
+| **Daily TOTP Login (`07:25`)** | `tp auth-login --totp <6-digit>` | Runs one `totp_login` attempt via `neo_api_client` (no MPIN, no retries, TOTP never saved), writes `session.json` (`0600`). |
 | **Live-Quote Verify (`09:01` / `09:05`)** | `tp auth-verify --attempt primary\|fallback` | Verifies today's Kotak session returns valid non-NULL live quotes before `09:15 IST` (`fallback` runs once at `09:05` if `09:01` fails). |
 | **Pre-Market Brief (`08:45`)** | `tp premarket` | Checks session status, active `M1`/`M2` monthly expiries & DTE, VIX IVP, breadth regime, open `positions`, and up to 3 `journal_notes`. |
 | **OC Baseline / Close (`09:20` / `15:30:15`)** | `tp collect-oc --slot 09:20` / `tp collect-oc --eod-close` | Stores raw monthly `M1_MONTHLY`/`M2_MONTHLY` quotes (`09:20` baseline; `--eod-close` also saves `15:15–15:30` stub bar). Silent on success. |
@@ -56,13 +59,14 @@ Global flags (accepted before or after the subcommand): `--config <path>`, `--as
 
 ## Exact Mon–Fri IST Crontab (`TZ=Asia/Kolkata`)
 
-Zero jobs run on weekends or NSE holidays (every command also enforces `is_trading_day` internally and exits `10` on holidays).
+Zero jobs run on weekends or NSE holidays (`config/config.yaml -> market.holidays`, covering 2026 and tentative 2027 — confirm 2027 against the official NSE circular when published and append `2028:`+ as needed; every command also enforces `is_trading_day` internally and exits `10` on holidays).
 
 ```cron
 TZ=Asia/Kolkata
 TP=/path/to/thinking-partner/.venv/bin/tp
 
-# 07:25 IST — Instinct prompts user on WhatsApp for one-time 6-digit TOTP (1 login attempt only; never saved)
+# 07:25 IST — Agent prompts user on WhatsApp for one-time 6-digit TOTP, then runs:
+#   $TP auth-login --totp <6-digit>   (1 attempt only; no MPIN; TOTP never saved)
 # 08:45 IST — Pre-market desk brief
 45 8 * * 1-5 $TP premarket
 
